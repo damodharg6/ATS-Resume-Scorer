@@ -41,6 +41,10 @@ class FileParsingError(ATSBaseError):
 class TextExtractionError(ATSBaseError):
     pass
 
+class AIServiceError(ATSBaseError):
+    """The AI service could not read the text. Never replace its answer with made-up data."""
+    pass
+
 def log_error(error: Exception, context: Optional[str] = None, **kwargs) -> None:
     """Log an error simply."""
     logger.error(f"Error in {context or 'unknown'}: {error}")
