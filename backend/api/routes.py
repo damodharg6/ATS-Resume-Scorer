@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from backend.api.auth import get_current_user
 from backend.models.schemas import AnalysisResponse, ComponentScores, JDComparison, SkillValidationDetails
 from backend.utils.file_utils import (
+    AIServiceError,
     get_default_grammar_results,
     get_default_location_results,
     get_default_skill_validation_results,
@@ -64,6 +65,8 @@ async def analyze_resume(
             embedder=embedder,
             job_description=job_description
         )
+    except AIServiceError as exc:
+        raise HTTPException(status_code=503, detail=exc.user_message)
     except Exception as exc:
         logger.error(f'Full analysis pipeline failed: {exc}')
         raise HTTPException(status_code=500, detail=f'Analysis pipeline failed: {exc}')

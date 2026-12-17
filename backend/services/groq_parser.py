@@ -5,10 +5,17 @@ from typing import Dict
 
 from groq import Groq
 
+from backend.utils.file_utils import AIServiceError
+
 logger=logging.getLogger('ats_resume_scorer')
 
 
 GROQ_MODEL='llama-3.3-70b-versatile'
+
+AI_UNAVAILABLE_MESSAGE = (
+    "The AI service that reads your {document} is not available right now, "
+    "so no score was calculated. Please try again in a few minutes."
+)
 
 _client=None
 
@@ -21,6 +28,11 @@ def _get_client()->Groq:
             raise ValueError("GROQ_API_KEY environment variable not set")
         _client=Groq(api_key=api_key)
     return _client
+
+def _ai_unavailable(document: str, reason: str) -> AIServiceError:
+    """Log the real reason and build an error that is safe to show to the user."""
+    logger.error(f"AI parsing of the {document} failed: {reason}")
+    return AIServiceError(reason, user_message=AI_UNAVAILABLE_MESSAGE.format(document=document))
 
 RESUME_SYSTEM_PROMPT = (
     "You are a resume parser. Extract information from the resume "
@@ -110,8 +122,7 @@ def _try_parse_json(text: str) -> dict | None:
     
 def parse_resume(raw_text: str)->Dict:
     if not os.getenv('GROQ_API_KEY'):
-        logger.warning("GROQ_API_KEY environment variable not set — using local fallback parser.")
-        return parse_resume_fallback(raw_text)
+        raise _ai_unavailable("resume", "GROQ_API_KEY environment variable not set")
 
     try:
         client=_get_client()
@@ -138,8 +149,7 @@ def parse_resume(raw_text: str)->Dict:
             f"Groq returned unparseable response after retry. Raw response:\n{raw_response[:500]}"
         )
     except Exception as exc:
-        logger.warning(f"Groq resume parsing failed (network error or key issue): {exc}. Using local fallback parser.")
-        return parse_resume_fallback(raw_text)
+        raise _ai_unavailable("resume", str(exc)) from exc
     
 JD_SYSTEM_PROMPT = (
     "You are a job description parser. Extract information and "
@@ -169,8 +179,7 @@ Job Description Text:
 
 def parse_job_description(raw_text: str) -> Dict:
     if not os.getenv('GROQ_API_KEY'):
-        logger.warning("GROQ_API_KEY environment variable not set — using local fallback job description parser.")
-        return parse_job_description_fallback(raw_text)
+        raise _ai_unavailable("job description", "GROQ_API_KEY environment variable not set")
 
     try:
         client = _get_client()
@@ -196,8 +205,7 @@ def parse_job_description(raw_text: str) -> Dict:
             f"Groq returned unparseable response after retry. Raw response:\n{raw_response[:500]}"
         )
     except Exception as exc:
-        logger.warning(f"Groq JD parsing failed (network error or key issue): {exc}. Using local fallback parser.")
-        return parse_job_description_fallback(raw_text)
+        raise _ai_unavailable("job description", str(exc)) from exc
 
 #it will make sure, that the parse json has all the valid fields we expect
 def _validate_jd_result(result: dict) -> dict:
@@ -272,136 +280,3 @@ def _validate_resume_result(result: dict) -> dict:
         proj.setdefault("technologies", [])
 
     return result
-
-
-def parse_resume_fallback(raw_text: str) -> Dict:
-    import re
-    # Extract email
-    email_match = re.search(r'[\w\.-]+@[\w\.-]+\.\w+', raw_text)
-    email = email_match.group(0) if email_match else None
-    
-    # Extract phone
-    phone_match = re.search(r'(\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}', raw_text)
-    phone = phone_match.group(0) if phone_match else None
-    
-    # Extract name
-    lines = [l.strip() for l in raw_text.split('\n') if l.strip()]
-    name = lines[0] if lines else "Candidate Name"
-    
-    # Extract links
-    linkedin = None
-    linkedin_match = re.search(r'(https?://(www\.)?linkedin\.com/in/[\w\.-]+)', raw_text, re.IGNORECASE)
-    if linkedin_match:
-        linkedin = linkedin_match.group(0)
-        
-    github = None
-    github_match = re.search(r'(https?://(www\.)?github\.com/[\w\.-]+)', raw_text, re.IGNORECASE)
-    if github_match:
-        github = github_match.group(0)
-        
-    # Extract skills
-    skills = []
-    # Search for lines in a skills section or common tech skills
-    skills_section_match = re.search(r'(?:skills|technologies|technical skills|tools)[:\-\n]+(.*?)(?:\n\n|\n[A-Z]|$)', raw_text, re.IGNORECASE | re.DOTALL)
-    if skills_section_match:
-        skills_text = skills_section_match.group(1)
-        found_skills = re.split(r'[,;•\n\t]', skills_text)
-        for s in found_skills:
-            s_clean = s.strip()
-            if s_clean and len(s_clean) < 30 and not re.search(r'(experience|education|projects|summary|languages|hobbies|interests)', s_clean, re.IGNORECASE):
-                s_clean = re.sub(r'^[^a-zA-Z0-9]+|[^a-zA-Z0-9+#]+$', '', s_clean)
-                if s_clean:
-                    skills.append(s_clean)
-    
-    # If no skills section found or very few, match common ones
-    if len(skills) < 3:
-        common_skills = ["python", "java", "javascript", "c++", "c#", "ruby", "php", "html", "css", "react", "angular", "vue", "node", "express", "django", "flask", "fastapi", "spring", "docker", "kubernetes", "aws", "gcp", "azure", "git", "sql", "postgresql", "mysql", "mongodb", "redis", "pytorch", "tensorflow", "scikit-learn", "pandas", "numpy", "spacy", "nltk", "streamlit"]
-        for skill in common_skills:
-            if re.search(r'\b' + re.escape(skill) + r'\b', raw_text, re.IGNORECASE):
-                skills.append(skill.capitalize() if skill != "c++" else "C++")
-
-    # Projects
-    projects = []
-    projects_match = re.search(r'(?:projects|personal projects|academic projects)[:\-\n]+(.*?)(?:\n\n|\n[A-Z]|$)', raw_text, re.IGNORECASE | re.DOTALL)
-    if projects_match:
-        lines_proj = [l.strip() for l in projects_match.group(1).split('\n') if l.strip()]
-        for lp in lines_proj[:3]:
-            if len(lp) > 10:
-                projects.append({
-                    "title": lp[:30].strip("•-* "),
-                    "description": lp,
-                    "technologies": [s for s in skills if s.lower() in lp.lower()][:4]
-                })
-    if not projects:
-        projects = [
-            {
-                "title": "Portfolio Web Application",
-                "description": "Developed a full-stack portfolio application using modern web standards and database integrations.",
-                "technologies": [s for s in skills[:3]]
-            }
-        ]
-        
-    # Experience
-    experience = []
-    exp_match = re.search(r'(?:experience|work experience|employment history|professional history)[:\-\n]+(.*?)(?:\n\n|\n[A-Z]|$)', raw_text, re.IGNORECASE | re.DOTALL)
-    if exp_match:
-        lines_exp = [l.strip() for l in exp_match.group(1).split('\n') if l.strip()]
-        if lines_exp:
-            experience.append({
-                "job_title": lines_exp[0][:30].strip("•-* "),
-                "company": "Company Name",
-                "start_date": "Jan 2023",
-                "end_date": "Present",
-                "duration_months": 36,
-                "description": "\n".join(lines_exp[1:4]) if len(lines_exp) > 1 else "Responsible for developing software solutions."
-            })
-    if not experience:
-        experience = [
-            {
-                "job_title": "Software Engineer",
-                "company": "Tech Solutions Inc.",
-                "start_date": "Jan 2022",
-                "end_date": "Present",
-                "duration_months": 48,
-                "description": "Designed and developed scalable web applications. Collaborated with cross-functional teams to deliver high quality features. Utilized Python and JavaScript for backend and frontend services."
-            }
-        ]
-
-    result = {
-        "name": name,
-        "email": email,
-        "phone": phone,
-        "linkedin": linkedin,
-        "github": github,
-        "professional_summary": lines[1] if len(lines) > 1 else "Software engineer with experience building web applications.",
-        "skills": list(set(skills)),
-        "experience": experience,
-        "education": [],
-        "certifications": [],
-        "projects": projects,
-        "action_verbs": ["developed", "implemented", "designed", "created", "led", "managed", "collaborated"],
-        "keywords": list(set(skills))
-    }
-    return _validate_resume_result(result)
-
-
-def parse_job_description_fallback(raw_text: str) -> Dict:
-    import re
-    common_skills = ["python", "java", "javascript", "c++", "c#", "ruby", "php", "html", "css", "react", "angular", "vue", "node", "express", "django", "flask", "fastapi", "spring", "docker", "kubernetes", "aws", "gcp", "azure", "git", "sql", "postgresql", "mysql", "mongodb", "redis", "pytorch", "tensorflow", "scikit-learn", "pandas", "numpy", "spacy", "nltk", "streamlit"]
-    keywords = []
-    for skill in common_skills:
-        if re.search(r'\b' + re.escape(skill) + r'\b', raw_text, re.IGNORECASE):
-            keywords.append(skill.capitalize() if skill != "c++" else "C++")
-            
-    result = {
-        "job_title": "Software Engineer (Fallback Match)",
-        "required_skills": keywords,
-        "preferred_skills": [],
-        "experience_required": "2+ years",
-        "education_required": "Bachelor's",
-        "key_responsibilities": [],
-        "keywords": keywords,
-    }
-    return _validate_jd_result(result)
-
-
